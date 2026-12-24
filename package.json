@@ -7,7 +7,7 @@
 	"types": "/src/index.d.ts",
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/TerbiumOS/TFS"
+		"url": "git+https://github.com/TerbiumOS/TFS.git"
 	},
 	"scripts": {
 		"dev": "rspack dev",
