@@ -129,14 +129,19 @@ export declare class FS {
 	private fdCounter;
 	private openFiles;
 	private readonly directoryHandleCache;
+	private readonly symlinkCache;
 	private readonly packIdx;
 	constructor(handle: FileSystemDirectoryHandle);
 	private validatePackIndexEntries;
 	private splitPath;
 	private clearDirectoryCache;
+	private clearSymlinkCache;
 	/** Clears cached directory handles after the backing store is reformatted. */
 	clearCaches(): void;
 	private getDirectoryHandleForPath;
+	private splitParent;
+	private readSymlinkTarget;
+	private detectSymlink;
 	/**
 	 * Normalizes the given path, resolving relative segments like "." and "..".
 	 * If `currPath` is provided, it is used as the base for relative paths.
