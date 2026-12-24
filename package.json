@@ -1,7 +1,7 @@
 {
 	"name": "@terbiumos/tfs",
 	"displayName": "TFS",
-	"version": "1.1.0",
+	"version": "1.2.0-dev",
 	"description": "The drop in Filer replacement you have been waiting for. Completely Typed and Built with TypeScript",
 	"type": "module",
 	"types": "/src/index.d.ts",
@@ -12,6 +12,7 @@
 	"scripts": {
 		"dev": "rspack dev",
 		"build": "rspack build --configLoader=native",
+		"bench": "node bench/serve.mjs",
 		"check": "biome check . --write",
 		"fmt": "biome format --write .",
 		"test": "cd ./demo && npm run test",

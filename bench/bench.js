@@ -315,7 +315,7 @@ const SCENARIOS = [
 	{
 		id: "append-1kb",
 		category: "Writes",
-		name: "append 1 KB to file",
+		name: "append 1 KB to growing file",
 		op: "append",
 		data: "1kb",
 		path: () => "append/file.bin",
@@ -556,8 +556,8 @@ const renderMeta = meta => {
 		["Base iterations", `${ITERATIONS} (measured) + up to ${WARMUP} warmup`],
 		["User agent", meta.userAgent],
 		["Hardware concurrency", String(meta.hardwareConcurrency ?? "unknown")],
-		["OPFS roots", `${BENCH_ROOT}/native, ${BENCH_ROOT}/tfs-current, ${BENCH_ROOT}/tfs-old`],
-		["LightningFS database", LIGHTNING_DB],
+		["OPFS roots", `${BENCH_ROOT}/<scenario>/{native,tfs-current,tfs-old} (fresh root per scenario)`],
+		["LightningFS databases", `${LIGHTNING_DB}-<scenario>`],
 		["Implementations", IMPL_ORDER.map(id => `${IMPL_LABELS[id]}: ${meta.implementations[id]}`).join(" | ")],
 	];
 	$("meta").innerHTML = rows.map(([label, value]) => `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd>`).join("");
@@ -674,13 +674,20 @@ const downloadJson = () => {
 // Benchmark driver
 // ---------------------------------------------------------------------------
 
-const createImplementations = async () => {
-	const opfs = await navigator.storage.getDirectory();
-	await opfs.removeEntry(BENCH_ROOT, { recursive: true }).catch(() => {});
-	const benchDir = await opfs.getDirectoryHandle(BENCH_ROOT, { create: true });
-	const nativeRoot = await benchDir.getDirectoryHandle("native", { create: true });
-	const currentRoot = await benchDir.getDirectoryHandle("tfs-current", { create: true });
-	const oldRoot = await benchDir.getDirectoryHandle("tfs-old", { create: true });
+const IMPLEMENTATION_VERSIONS = {
+	native: "browser File System Access API (OPFS)",
+	tfsCurrent: `@terbiumos/tfs ${window.TFSCurrent?.version ?? "1.1.0"} (dist/web/tfs.js)`,
+	tfsOld: `@terbiumos/tfs 1.1.0 (git ${TFS_OLD_COMMIT})`,
+	lightning: `@isomorphic-git/lightning-fs ${LIGHTNING_VERSION}`,
+};
+
+// Each scenario gets its own OPFS root per implementation and its own LightningFS
+// database, so files/metadata left by earlier scenarios cannot skew later timings.
+const createScenarioImplementations = async (benchDir, scenarioId) => {
+	const scenarioDir = await benchDir.getDirectoryHandle(scenarioId, { create: true });
+	const nativeRoot = await scenarioDir.getDirectoryHandle("native", { create: true });
+	const currentRoot = await scenarioDir.getDirectoryHandle("tfs-current", { create: true });
+	const oldRoot = await scenarioDir.getDirectoryHandle("tfs-old", { create: true });
 
 	const currentTfs = new window.TFSCurrent(currentRoot);
 	await currentTfs.ready;
@@ -688,21 +695,13 @@ const createImplementations = async () => {
 	await oldTfs.ready;
 
 	const lightningFs = new window.LightningFS();
-	await lightningFs.promises.init(LIGHTNING_DB, { wipe: true });
+	await lightningFs.promises.init(`${LIGHTNING_DB}-${scenarioId}`, { wipe: true });
 
 	return {
-		implementations: {
-			native: withCompositeOps("native", IMPL_LABELS.native, createNativeOps(nativeRoot)),
-			tfsCurrent: withCompositeOps("tfsCurrent", IMPL_LABELS.tfsCurrent, createTfsOps(currentTfs.fs.promises)),
-			tfsOld: withCompositeOps("tfsOld", IMPL_LABELS.tfsOld, createTfsOps(oldTfs.fs.promises)),
-			lightning: withCompositeOps("lightning", IMPL_LABELS.lightning, createLightningOps(lightningFs.promises)),
-		},
-		versions: {
-			native: "browser File System Access API (OPFS)",
-			tfsCurrent: `@terbiumos/tfs ${window.TFSCurrent?.version ?? "1.1.0"} (dist/web/tfs.js)`,
-			tfsOld: `@terbiumos/tfs 1.1.0 (git ${TFS_OLD_COMMIT})`,
-			lightning: `@isomorphic-git/lightning-fs ${LIGHTNING_VERSION}`,
-		},
+		native: withCompositeOps("native", IMPL_LABELS.native, createNativeOps(nativeRoot)),
+		tfsCurrent: withCompositeOps("tfsCurrent", IMPL_LABELS.tfsCurrent, createTfsOps(currentTfs.fs.promises)),
+		tfsOld: withCompositeOps("tfsOld", IMPL_LABELS.tfsOld, createTfsOps(oldTfs.fs.promises)),
+		lightning: withCompositeOps("lightning", IMPL_LABELS.lightning, createLightningOps(lightningFs.promises)),
 	};
 };
 
@@ -717,8 +716,10 @@ const run = async () => {
 	window.benchResults = results;
 	window.benchMeta = null;
 	try {
-		setStatus("initializing implementations...");
-		const { implementations, versions } = await createImplementations();
+		setStatus("initializing benchmark storage...");
+		const opfs = await navigator.storage.getDirectory();
+		await opfs.removeEntry(BENCH_ROOT, { recursive: true }).catch(() => {});
+		const benchDir = await opfs.getDirectoryHandle(BENCH_ROOT, { create: true });
 		const scenarios = ONLY.length ? SCENARIOS.filter(scenario => ONLY.includes(scenario.id)) : SCENARIOS;
 		const meta = {
 			startedAt,
@@ -727,7 +728,7 @@ const run = async () => {
 			hardwareConcurrency: navigator.hardwareConcurrency,
 			iterations: ITERATIONS,
 			warmup: WARMUP,
-			implementations: versions,
+			implementations: IMPLEMENTATION_VERSIONS,
 			scenarios: scenarios.map(scenario => scenario.id),
 		};
 		window.benchMeta = meta;
@@ -739,6 +740,7 @@ const run = async () => {
 			const implOrder = IMPL_ORDER.map((_, offset) => IMPL_ORDER[(offset + scenarioIndex) % IMPL_ORDER.length]);
 			const result = { id: scenario.id, name: scenario.name, category: scenario.category, impls: {} };
 			results.push(result);
+			const implementations = await createScenarioImplementations(benchDir, scenario.id);
 			for (const implId of implOrder) {
 				const adapter = implementations[implId];
 				setStatus(`${scenarioIndex + 1}/${scenarios.length} ${scenario.name} — ${adapter.label}`);

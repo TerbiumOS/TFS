@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" href="data:,">
     <title>TFS Benchmark Suite</title>
     <style>
         :root { color-scheme: light; }
@@ -52,9 +53,10 @@
         Compares <strong>Native OPFS</strong>, <strong>TFS current</strong> (<code>dist/web/tfs.js</code>),
         <strong>TFS original</strong> (git commit <code>a0489bf</code>, built from the pre-optimization sources), and
         <strong>LightningFS 4.10.5</strong> (<code>@isomorphic-git/lightning-fs</code>, IndexedDB-backed).
-        Every implementation runs the same scenario against its own isolated root:
-        OPFS <code>tfs-bench/native</code>, <code>tfs-bench/tfs-current</code> and <code>tfs-bench/tfs-old</code>,
-        and the IndexedDB database <code>tfs-bench-lightning</code>.
+        Every implementation runs every scenario against its own fresh, isolated root:
+        OPFS <code>tfs-bench/&lt;scenario&gt;/{native,tfs-current,tfs-old}</code>,
+        and the IndexedDB database <code>tfs-bench-lightning-&lt;scenario&gt;</code>.
+        Nothing written by one scenario can affect another.
     </p>
     <p>
         Times are milliseconds per operation (one iteration = one operation, or one full batch for the stress tests).
@@ -63,6 +65,13 @@
         <code>appendFile</code>, its append scenario is a <code>readFile</code> + <code>writeFile</code> combination.
         Each scenario discards warmup iterations and reports median, p95, p99, mean, min, max and ops/s.
         Ratios are medians: 1.00x means the same speed as native OPFS.
+    </p>
+    <p class="warn">
+        LightningFS caveat: LightningFS keeps its file metadata in an in-memory CacheFS and debounces writing its
+        superblock to IndexedDB (500 ms), so its metadata operations (stat, readdir, mkdir, rmdir) are much faster
+        than real persistent stores and do not wait for the metadata to reach disk. TFS and native OPFS are durable
+        when the operation resolves (TFS coalesces only its <code>.TSD</code> metadata write, flushed within ~250 ms or
+        on <code>flushMetadata()</code> / page hide).
     </p>
     <div class="controls">
         <span>Iterations: <code id="iterations"></code> (override with <code>?n=500</code>)</span>
