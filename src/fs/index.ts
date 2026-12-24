@@ -94,6 +94,7 @@ export class FS {
 	private fdCounter = 0;
 	private openFiles: Map<number, { handle: FileSystemFileHandle; path: string; flags: string }> = new Map();
 	private readonly directoryHandleCache = new Map<string, Promise<FileSystemDirectoryHandle>>();
+	private readonly symlinkCache = new Map<string, boolean>();
 	private readonly packIdx = "ff744f63";
 
 	constructor(handle: FileSystemDirectoryHandle) {
@@ -150,25 +151,79 @@ export class FS {
 		}
 	}
 
+	private clearSymlinkCache(path: string) {
+		const normalizedPath = this.normalizePath(path);
+		this.symlinkCache.delete(normalizedPath);
+		for (const key of Array.from(this.symlinkCache.keys())) {
+			if (key.startsWith(`${normalizedPath}/`)) {
+				this.symlinkCache.delete(key);
+			}
+		}
+	}
+
 	/** Clears cached directory handles after the backing store is reformatted. */
 	clearCaches() {
 		this.directoryHandleCache.clear();
+		this.symlinkCache.clear();
 	}
 
 	private getDirectoryHandleForPath(path: string, create = false): Promise<FileSystemDirectoryHandle> {
 		const normalizedPath = this.normalizePath(path);
 		if (normalizedPath === "/") return Promise.resolve(this.handle);
-		if (!create) {
-			const cached = this.directoryHandleCache.get(normalizedPath);
-			if (cached) return cached;
-		}
+		const cached = this.directoryHandleCache.get(normalizedPath);
+		if (cached) return cached;
 		const parts = this.splitPath(normalizedPath);
-		let dirPromise: Promise<FileSystemDirectoryHandle> = Promise.resolve(this.handle);
-		for (const part of parts) {
-			dirPromise = dirPromise.then(dirHandle => dirHandle.getDirectoryHandle(part, { create }));
+		// Walk from the deepest cached ancestor so repeated operations do not re-resolve from the root.
+		let basePromise: Promise<FileSystemDirectoryHandle> = Promise.resolve(this.handle);
+		let basePath = "";
+		let startIndex = 0;
+		let ancestor = normalizedPath;
+		for (let index = parts.length - 1; index >= 1; index--) {
+			ancestor = ancestor.slice(0, ancestor.lastIndexOf("/"));
+			const ancestorPromise = this.directoryHandleCache.get(ancestor);
+			if (ancestorPromise) {
+				basePromise = ancestorPromise;
+				basePath = ancestor;
+				startIndex = index;
+				break;
+			}
 		}
-		if (!create) this.directoryHandleCache.set(normalizedPath, dirPromise);
+		let dirPromise = basePromise;
+		let currentPath = basePath;
+		for (let index = startIndex; index < parts.length; index++) {
+			const part = parts[index];
+			if (part === undefined) continue;
+			currentPath = `${currentPath}/${part}`;
+			const parentPromise = dirPromise;
+			dirPromise = parentPromise.then(dirHandle => dirHandle.getDirectoryHandle(part, { create }));
+			const pending = dirPromise;
+			this.directoryHandleCache.set(currentPath, pending);
+			pending.catch(() => {
+				if (this.directoryHandleCache.get(currentPath) === pending) this.directoryHandleCache.delete(currentPath);
+			});
+		}
 		return dirPromise;
+	}
+
+	private splitParent(normalizedPath: string): { parentPath: string; name: string } {
+		const index = normalizedPath.lastIndexOf("/");
+		if (index <= 0) return { parentPath: "/", name: normalizedPath.slice(index + 1) };
+		return { parentPath: normalizedPath.slice(0, index), name: normalizedPath.slice(index + 1) };
+	}
+
+	private async readSymlinkTarget(file: File): Promise<RegExpExecArray | null> {
+		if (file.size < 14) return null;
+		const head = await file.slice(0, 8).text();
+		if (head !== "symlink:") return null;
+		const text = await file.slice(0, 4096).text();
+		return /^symlink:(.+?):(file|dir|junction)$/.exec(text);
+	}
+
+	private async detectSymlink(file: File, normalizedPath: string): Promise<RegExpExecArray | null> {
+		if (this.symlinkCache.get(normalizedPath) === false) return null;
+		const match = await this.readSymlinkTarget(file);
+		this.symlinkCache.set(normalizedPath, match !== null);
+		return match;
 	}
 
 	/**
@@ -185,7 +240,13 @@ export class FS {
 	normalizePath(path: string, currPath?: string): string {
 		if (currPath) this.currPath = currPath;
 		if (!path) return this.currPath;
-		if (!path.startsWith("/")) path = this.currPath + "/" + path;
+		if (path.charCodeAt(0) === 47) {
+			// Already-normalized absolute paths are the common case; avoid allocating segments.
+			const isSimple = path === "/" || (path.charCodeAt(path.length - 1) !== 47 && !path.includes("//") && !path.includes("/."));
+			if (isSimple) return path;
+		} else {
+			path = `${this.currPath}/${path}`;
+		}
 
 		const parts = path.split("/").filter(Boolean);
 		const stack: string[] = [];
@@ -252,11 +313,9 @@ export class FS {
 			if (cb && typeof cb === "function") cb(genError("SecurityError", normalizedPath));
 			return;
 		}
-		const pathParts = this.splitPath(normalizedPath);
-		const fileName = pathParts[pathParts.length - 1];
-		const parentPath = pathParts.length > 1 ? `/${pathParts.slice(0, -1).join("/")}` : "/";
+		const { parentPath, name: fileName } = this.splitParent(normalizedPath);
 		this.getDirectoryHandleForPath(parentPath, true)
-			.then(dirHandle => dirHandle.getFileHandle(fileName as string, { create: true }))
+			.then(dirHandle => dirHandle.getFileHandle(fileName, { create: true }))
 			.then(fileHandle => fileHandle.createWritable())
 			.then(async writable => {
 				let toWrite: string | ArrayBuffer | Blob | ArrayBufferLike | BlobPart[];
@@ -356,12 +415,12 @@ export class FS {
 				// @ts-expect-error
 				await writable.write(toWrite);
 				await writable.close();
+				this.symlinkCache.delete(normalizedPath);
 				if (!this.perms[normalizedPath]) {
 					const entry = { perms: ["a"], uid: 0, gid: 0 };
 					await updMeta(this.handle, { [normalizedPath]: entry });
-					this.perms = { ...this.perms, [normalizedPath]: entry };
+					this.perms[normalizedPath] = entry;
 				}
-				if (pathParts.length > 1) this.clearDirectoryCache(parentPath);
 			})
 			.then(() => {
 				if (cb && typeof cb === "function") cb(null);
@@ -420,11 +479,9 @@ export class FS {
 			if (cb && typeof cb === "function") cb(genError("SecurityError", normalizedPath), null);
 			return;
 		}
-		const pathParts = this.splitPath(normalizedPath);
-		const fileName = pathParts[pathParts.length - 1];
-		const parentPath = pathParts.length > 1 ? `/${pathParts.slice(0, -1).join("/")}` : "/";
+		const { parentPath, name: fileName } = this.splitParent(normalizedPath);
 		this.getDirectoryHandleForPath(parentPath)
-			.then(dirHandle => dirHandle.getFileHandle(fileName as string))
+			.then(dirHandle => dirHandle.getFileHandle(fileName))
 			.then(fileHandle => fileHandle.getFile())
 			.then(file => {
 				if (type === "arraybuffer") {
@@ -501,7 +558,7 @@ export class FS {
 			.then(async () => {
 				const entry = { perms: ["a"], uid: 0, gid: 0 };
 				await updMeta(this.handle, { [normalizedPath]: entry });
-				this.perms = { ...this.perms, [normalizedPath]: entry };
+				this.perms[normalizedPath] = entry;
 				callback?.(null);
 			})
 			.catch(err => callback?.(genError(err, dir)));
@@ -600,9 +657,7 @@ export class FS {
 			});
 			return;
 		}
-		const pathParts = this.splitPath(normalizedPath);
-		const lastPart = pathParts[pathParts.length - 1];
-		const parentPath = pathParts.length > 1 ? `/${pathParts.slice(0, -1).join("/")}` : "/";
+		const { parentPath, name: lastPart } = this.splitParent(normalizedPath);
 		const perms = this.perms[normalizedPath];
 		let perm: number;
 		if (perms && perms.perms.includes("a")) {
@@ -620,53 +675,49 @@ export class FS {
 					.getFileHandle(lastPart as string)
 					.then(fileHandle =>
 						fileHandle.getFile().then(file =>
-							file
-								.slice(0, 4096)
-								.text()
-								.then(text => {
-									const isSymlink = /^symlink:(.+?):(file|dir|junction)$/.exec(text);
-									if (isSymlink) {
-										const target = isSymlink[1];
-										this.stat(target as string, (err, stats) => {
-											if (err) {
-												callback(genError(err, target), null);
-											} else if (stats) {
-												callback(null, {
-													...stats,
-													dev: "OPFS",
-													mime: "application/symlink",
-													type: "SYMLINK",
-													isSymbolicLink: () => true,
-													isDirectory: () => stats.type === "DIRECTORY",
-													isFile: () => stats.type !== "DIRECTORY",
-													mode: this.perms[normalizedPath]?.uid! || 0o120777,
-													atime: new Date(),
-													atimeMs: new Date().getTime(),
-												});
-											}
-										});
-									} else {
-										callback(null, {
-											name: file.name,
-											size: file.size,
-											mime: file.type,
-											type: file.type === "DIRECTORY" ? "DIRECTORY" : "FILE",
-											ctime: new Date(file.lastModified),
-											mtime: new Date(file.lastModified),
-											atime: new Date(),
-											ctimeMs: file.lastModified,
-											mtimeMs: file.lastModified,
-											atimeMs: new Date().getTime(),
-											dev: "OPFS",
-											isSymbolicLink: () => false,
-											isDirectory: () => file.type === "DIRECTORY",
-											isFile: () => file.type !== "DIRECTORY",
-											uid: 0,
-											gid: 0,
-											mode: perm,
-										});
-									}
-								}),
+							this.detectSymlink(file, normalizedPath).then(isSymlink => {
+								if (isSymlink) {
+									const target = isSymlink[1];
+									this.stat(target as string, (err, stats) => {
+										if (err) {
+											callback(genError(err, target), null);
+										} else if (stats) {
+											callback(null, {
+												...stats,
+												dev: "OPFS",
+												mime: "application/symlink",
+												type: "SYMLINK",
+												isSymbolicLink: () => true,
+												isDirectory: () => stats.type === "DIRECTORY",
+												isFile: () => stats.type !== "DIRECTORY",
+												mode: this.perms[normalizedPath]?.uid! || 0o120777,
+												atime: new Date(),
+												atimeMs: new Date().getTime(),
+											});
+										}
+									});
+								} else {
+									callback(null, {
+										name: file.name,
+										size: file.size,
+										mime: file.type,
+										type: file.type === "DIRECTORY" ? "DIRECTORY" : "FILE",
+										ctime: new Date(file.lastModified),
+										mtime: new Date(file.lastModified),
+										atime: new Date(),
+										ctimeMs: file.lastModified,
+										mtimeMs: file.lastModified,
+										atimeMs: new Date().getTime(),
+										dev: "OPFS",
+										isSymbolicLink: () => false,
+										isDirectory: () => file.type === "DIRECTORY",
+										isFile: () => file.type !== "DIRECTORY",
+										uid: 0,
+										gid: 0,
+										mode: perm,
+									});
+								}
+							}),
 						),
 					)
 					.catch(err => {
@@ -769,9 +820,7 @@ export class FS {
 			});
 			return;
 		}
-		const pathParts = this.splitPath(normalizedPath);
-		const lastPart = pathParts[pathParts.length - 1];
-		const parentPath = pathParts.length > 1 ? `/${pathParts.slice(0, -1).join("/")}` : "/";
+		const { parentPath, name: lastPart } = this.splitParent(normalizedPath);
 		const perms = this.perms[normalizedPath];
 		let perm: number;
 		if (perms && perms.perms.includes("a")) {
@@ -887,48 +936,76 @@ export class FS {
 	 * });
 	 */
 	appendFile(path: string, data: string | ArrayBuffer | ArrayBufferView, callback: (err: Error | null) => void) {
-		this.readFile(path, "arraybuffer", (err, existingData) => {
-			if (err && err.name !== "NotFoundError") {
-				callback(genError(err, path));
-				return;
+		const normalizedPath = this.normalizePath(path);
+		if (normalizedPath in this.perms && this.perms[normalizedPath] && !(this.perms[normalizedPath].perms.includes("w") || this.perms[normalizedPath].perms.includes("a"))) {
+			if (callback) callback(genError("SecurityError", normalizedPath));
+			return;
+		}
+		if (typeof data !== "string" && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) {
+			if (callback) callback(genError("invalid data type"));
+			return;
+		}
+		const { parentPath, name: fileName } = this.splitParent(normalizedPath);
+		const chunk = data as unknown as Parameters<FileSystemWritableFileStream["write"]>[0];
+		(async () => {
+			const dirHandle = await this.getDirectoryHandleForPath(parentPath, true);
+			const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+			const file = await fileHandle.getFile();
+			let appended = false;
+			if (file.size === 0) {
+				const writable = await fileHandle.createWritable();
+				await writable.write(chunk);
+				await writable.close();
+				appended = true;
+			} else {
+				let writable: FileSystemWritableFileStream | null = null;
+				try {
+					// Append in place instead of reading and rewriting the whole file.
+					writable = await fileHandle.createWritable({ keepExistingData: true });
+					if (typeof writable.seek === "function") {
+						await writable.seek(file.size);
+						await writable.write(chunk);
+						await writable.close();
+						appended = true;
+					} else {
+						await writable.abort();
+					}
+				} catch {
+					if (writable) {
+						await writable.abort().catch(() => {});
+					}
+					appended = false;
+				}
 			}
-			const normalizedPath = this.normalizePath(path);
-			if (normalizedPath in this.perms && this.perms[normalizedPath] && !(this.perms[normalizedPath].perms.includes("w") || this.perms[normalizedPath].perms.includes("a"))) {
-				if (callback) callback(genError("SecurityError", normalizedPath));
-				return;
-			}
-			let newData: ArrayBuffer;
-			if (existingData) {
-				const existingArray = new Uint8Array(existingData);
+			if (!appended) {
+				const existing = await file.arrayBuffer();
 				let dataArray: Uint8Array;
 				if (typeof data === "string") {
 					dataArray = new TextEncoder().encode(data);
 				} else if (data instanceof ArrayBuffer) {
 					dataArray = new Uint8Array(data);
-				} else if (ArrayBuffer.isView(data)) {
-					dataArray = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 				} else {
-					callback(genError("invalid data type"));
-					return;
+					dataArray = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 				}
+				const existingArray = new Uint8Array(existing);
 				const combined = new Uint8Array(existingArray.length + dataArray.length);
 				combined.set(existingArray, 0);
 				combined.set(dataArray, existingArray.length);
-				newData = combined.buffer;
-			} else {
-				if (typeof data === "string") {
-					newData = new TextEncoder().encode(data).buffer;
-				} else if (data instanceof ArrayBuffer) {
-					newData = data;
-				} else if (ArrayBuffer.isView(data)) {
-					const sliced = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-					newData = sliced instanceof ArrayBuffer ? sliced : new ArrayBuffer(0);
-				} else {
-					callback(genError("invalid data type"));
-					return;
-				}
+				this.writeFile(normalizedPath, combined.buffer, "arraybuffer", err => {
+					if (!err) this.symlinkCache.delete(normalizedPath);
+					if (callback) callback(err);
+				});
+				return;
 			}
-			this.writeFile(path, newData, "arraybuffer", callback);
+			if (!this.perms[normalizedPath]) {
+				const entry = { perms: ["a"], uid: 0, gid: 0 };
+				await updMeta(this.handle, { [normalizedPath]: entry });
+				this.perms[normalizedPath] = entry;
+			}
+			this.symlinkCache.delete(normalizedPath);
+			if (callback) callback(null);
+		})().catch(err => {
+			if (callback) callback(genError(err, normalizedPath));
 		});
 	}
 
@@ -1024,7 +1101,7 @@ export class FS {
 			}
 			prevSnapshot = snapshot;
 		};
-		let interval: any = setInterval(scan, 500);
+		const interval: any = setInterval(scan, 500);
 		const watcher = {
 			on: (event: "rename" | "change", cb: (event: "rename" | "change", filename: string) => void) => {
 				emitter.on(event, cb);
@@ -1051,21 +1128,19 @@ export class FS {
 	 */
 	unlink(path: string, callback?: (err: Error | null) => void) {
 		const normalizedPath = this.normalizePath(path);
-		const pathParts = this.splitPath(normalizedPath);
-		const fileName = pathParts[pathParts.length - 1];
-		const parentPath = pathParts.length > 1 ? `/${pathParts.slice(0, -1).join("/")}` : "/";
+		const { parentPath, name: fileName } = this.splitParent(normalizedPath);
 		if (normalizedPath in this.perms && this.perms[normalizedPath] && !(this.perms[normalizedPath].perms.includes("w") || this.perms[normalizedPath].perms.includes("a"))) {
 			if (callback) callback(genError("SecurityError", normalizedPath));
 			return;
 		}
 		this.getDirectoryHandleForPath(parentPath)
 			.then(dirHandle => {
-				return dirHandle.removeEntry(fileName as string);
+				return dirHandle.removeEntry(fileName);
 			})
 			.then(async () => {
 				await updMeta(this.handle, { [normalizedPath]: true });
 				delete this.perms[normalizedPath];
-				if (pathParts.length > 1) this.clearDirectoryCache(parentPath);
+				this.symlinkCache.delete(normalizedPath);
 				if (callback) callback(null);
 			})
 			.catch(err => {
@@ -1086,23 +1161,22 @@ export class FS {
 	rmdir(path: string, optsorcb?: typeof callback | { recursive?: boolean }, callback?: (err: Error | null) => void) {
 		const normalizedPath = this.normalizePath(path);
 		const cb = typeof optsorcb === "function" ? optsorcb : callback!;
-		const pathParts = this.splitPath(normalizedPath);
-		const dirName = pathParts[pathParts.length - 1];
-		const parentPath = pathParts.length > 1 ? `/${pathParts.slice(0, -1).join("/")}` : "/";
+		const { parentPath, name: dirName } = this.splitParent(normalizedPath);
 		if (normalizedPath in this.perms && this.perms[normalizedPath] && !(this.perms[normalizedPath].perms.includes("w") || this.perms[normalizedPath].perms.includes("a"))) {
 			if (cb && typeof cb === "function") cb(genError("SecurityError", normalizedPath));
 			return;
 		}
 		this.getDirectoryHandleForPath(parentPath)
 			.then(dirHandle => {
-				return dirHandle.removeEntry(dirName as string);
+				return dirHandle.removeEntry(dirName);
 			})
 			.then(async () => {
 				await updMeta(this.handle, { [normalizedPath]: true });
 				for (const key of Object.keys(this.perms)) {
 					if (key === normalizedPath || key.startsWith(`${normalizedPath}/`)) delete this.perms[key];
 				}
-				if (pathParts.length > 1) this.clearDirectoryCache(parentPath);
+				this.clearDirectoryCache(normalizedPath);
+				this.clearSymlinkCache(normalizedPath);
 				if (cb && typeof cb === "function") cb(null);
 			})
 			.catch(err => {
@@ -1145,6 +1219,8 @@ export class FS {
 					}
 					this.clearDirectoryCache(oldP);
 					this.clearDirectoryCache(newP);
+					this.clearSymlinkCache(oldP);
+					this.clearSymlinkCache(newP);
 					const updates: { [key: string]: any } = {};
 					const dels: { [key: string]: boolean } = {};
 					for (const key of Object.keys(this.perms)) {
@@ -1252,6 +1328,7 @@ export class FS {
 			if (err) {
 				if (callback) callback(genError(err, path));
 			} else {
+				this.symlinkCache.set(this.normalizePath(path), true);
 				if (callback) callback(null);
 			}
 		});
@@ -1305,11 +1382,9 @@ export class FS {
 	 */
 	readlink(path: string, callback?: (err: Error | null, target: string | null) => void) {
 		const normalizedPath = this.normalizePath(path);
-		const pathParts = this.splitPath(normalizedPath);
-		const fileName = pathParts[pathParts.length - 1];
-		const parentPath = pathParts.length > 1 ? `/${pathParts.slice(0, -1).join("/")}` : "/";
+		const { parentPath, name: fileName } = this.splitParent(normalizedPath);
 		this.getDirectoryHandleForPath(parentPath)
-			.then(dirHandle => dirHandle.getFileHandle(fileName as string))
+			.then(dirHandle => dirHandle.getFileHandle(fileName))
 			.then(fileHandle => fileHandle.getFile())
 			.then(file => {
 				file.text().then(text => {
@@ -1490,7 +1565,7 @@ export class FS {
 		const updatedEntry = { ...permsEntry, perms };
 		updMeta(this.handle, { [normalizedPath]: updatedEntry })
 			.then(() => {
-				this.perms = { ...this.perms, [normalizedPath]: updatedEntry };
+				this.perms[normalizedPath] = updatedEntry;
 				callback?.(null);
 			})
 			.catch(error => callback?.(genError(error, normalizedPath)));
@@ -1518,7 +1593,7 @@ export class FS {
 		const updatedEntry = { ...permsEntry, uid, gid };
 		updMeta(this.handle, { [normalizedPath]: updatedEntry })
 			.then(() => {
-				this.perms = { ...this.perms, [normalizedPath]: updatedEntry };
+				this.perms[normalizedPath] = updatedEntry;
 				callback?.(null);
 			})
 			.catch(error => callback?.(genError(error, normalizedPath)));
@@ -1562,7 +1637,7 @@ export class FS {
 			const updatedEntry = { ...perms, perms: [...perms.perms, value] };
 			updMeta(this.handle, { [normalizedPath]: updatedEntry })
 				.then(() => {
-					this.perms = { ...this.perms, [normalizedPath]: updatedEntry };
+					this.perms[normalizedPath] = updatedEntry;
 					callback?.(null);
 				})
 				.catch(error => callback?.(genError(error, normalizedPath)));
@@ -1596,9 +1671,7 @@ export class FS {
 		const flagsStr = typeof flags === "number" ? flags.toString() : flags;
 		(async () => {
 			try {
-				const pathParts = this.splitPath(normalizedPath);
-				const fileName = pathParts[pathParts.length - 1];
-				const parentPath = pathParts.length > 1 ? `/${pathParts.slice(0, -1).join("/")}` : "/";
+				const { parentPath, name: fileName } = this.splitParent(normalizedPath);
 				let fileHandle: FileSystemFileHandle;
 				const shouldCreate = flagsStr.includes("w") || flagsStr.includes("a") || flagsStr === "wx" || flagsStr === "ax";
 				const shouldExist = flagsStr === "r" || flagsStr === "r+";

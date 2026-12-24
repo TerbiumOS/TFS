@@ -25,6 +25,10 @@ const MAX_RECORDS = 100_000;
 const MAX_FIELD_SIZE = 16 * 1024 * 1024;
 const metadataQueues = new WeakMap<FileSystemDirectoryHandle, Promise<void>>();
 const metadataCache = new WeakMap<FileSystemDirectoryHandle, MetadataState>();
+const dirtyHandles = new Set<FileSystemDirectoryHandle>();
+const scheduledFlushes = new WeakSet<FileSystemDirectoryHandle>();
+const FLUSH_DELAY_MS = 250;
+const FLUSH_PAGE_HIDE_EVENTS = ["pagehide", "beforeunload"] as const;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const MAGIC_BYTES = encoder.encode(MAGIC);
@@ -256,9 +260,52 @@ export const initializeMetadata = (handle: FileSystemDirectoryHandle): Promise<M
 		return cloneState(state);
 	});
 
+const persistDirty = (handle: FileSystemDirectoryHandle): Promise<void> =>
+	enqueue(handle, async () => {
+		const state = metadataCache.get(handle);
+		if (!state || !dirtyHandles.delete(handle)) return;
+		try {
+			await writeMetadata(handle, state);
+		} catch (error) {
+			dirtyHandles.add(handle);
+			throw error;
+		}
+	});
+
+const reportFlushError = (error: unknown) => console.error("[TFS.metadata] failed to persist metadata", genError(error, TSD_FILE));
+
+const flushDirtyHandles = () => {
+	for (const handle of Array.from(dirtyHandles)) {
+		if (!dirtyHandles.has(handle)) continue;
+		persistDirty(handle).catch(reportFlushError);
+	}
+};
+
+let pageHideFlushInstalled = false;
+const installPageHideFlush = () => {
+	if (pageHideFlushInstalled || typeof window === "undefined") return;
+	pageHideFlushInstalled = true;
+	for (const eventName of FLUSH_PAGE_HIDE_EVENTS) {
+		window.addEventListener(eventName, flushDirtyHandles);
+	}
+};
+
+const scheduleFlush = (handle: FileSystemDirectoryHandle) => {
+	installPageHideFlush();
+	dirtyHandles.add(handle);
+	if (scheduledFlushes.has(handle)) return;
+	scheduledFlushes.add(handle);
+	setTimeout(() => {
+		scheduledFlushes.delete(handle);
+		if (!dirtyHandles.has(handle)) return;
+		persistDirty(handle).catch(reportFlushError);
+	}, FLUSH_DELAY_MS);
+};
+
 export const updateMetadata = (handle: FileSystemDirectoryHandle, updates: MetadataUpdates = {}): Promise<void> =>
 	enqueue(handle, async () => {
 		const state = metadataCache.get(handle) ?? (await readMetadataFromDisk(handle));
+		metadataCache.set(handle, state);
 		let changed = false;
 		for (const [path, value] of Object.entries(updates)) {
 			if (value === true) {
@@ -279,20 +326,19 @@ export const updateMetadata = (handle: FileSystemDirectoryHandle, updates: Metad
 			state.perms[TSD_PATH] = tsdEntry;
 			changed = true;
 		}
-		if (!changed) {
-			metadataCache.set(handle, state);
-			return;
-		}
-		await writeMetadata(handle, state);
-		metadataCache.set(handle, state);
+		if (changed) scheduleFlush(handle);
 	});
 
 export const resetMetadata = (handle: FileSystemDirectoryHandle): Promise<MetadataState> =>
 	enqueue(handle, async () => {
 		const state = defaultState();
 		await writeMetadata(handle, state);
+		dirtyHandles.delete(handle);
 		metadataCache.set(handle, state);
 		return cloneState(state);
 	});
 
-export const flushMetadata = (handle: FileSystemDirectoryHandle): Promise<void> => metadataQueues.get(handle) ?? Promise.resolve();
+export const flushMetadata = async (handle: FileSystemDirectoryHandle): Promise<void> => {
+	if (dirtyHandles.has(handle)) await persistDirty(handle);
+	await (metadataQueues.get(handle) ?? Promise.resolve());
+};

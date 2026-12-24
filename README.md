@@ -72,7 +72,13 @@ As for the actual FS Usage, it remains the same as [Filer](https://github.com/fi
 
 TFS stores permission metadata in a compact binary `.TSD` index. The index is hidden from TFS directory listings and is initialized before `TFS.init()` resolves. Existing `.TFS_STORE` JSON files are migrated on first use, marked as migrated in the TSD header, and removed after the new index is safely written.
 
+Permission updates are kept in memory and written to `.TSD` in a single coalesced flush about 250ms after the last change, so file writes no longer wait on a full metadata rewrite. A change is only guaranteed on disk after that flush.
+
 For async performance tests, use `window.tfs.fs.promises.writeFile`, `readFile`, and `unlink`. The callback-style methods intentionally return `void` and must be measured through their callbacks.
+
+## Benchmarks
+
+`bench/index.html` compares TFS against native OPFS handles on the same operations. Build first (`npm run build`), serve the repo root over `localhost` (OPFS requires a secure context), then open `/bench/` and press **Run benchmark**. Use `/bench/?n=500` to change the iteration count.
 
 ## Contributing
 
