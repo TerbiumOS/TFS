@@ -5,6 +5,15 @@ import { initializeMetadata, type MetadataUpdates, TSD_FILE, updateMetadata } fr
 
 const BINARY_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "mp3", "wav", "ogg", "flac", "m4a", "aac", "mp4", "m4v", "mov", "avi", "mkv", "webm", "pdf", "zip", "tar", "gz", "tgz", "7z", "rar", "exe", "dll", "class", "bin", "idx", "pack"]);
 const INTERNAL_METADATA_FILES = new Set([".TFS_STORE", ".TSD"]);
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+const isArrayBufferView = (value: unknown): value is ArrayBufferView => ArrayBuffer.isView(value);
+const APPEND_REWRITE_LIMIT = 4 * 1024 * 1024;
+const toBytes = (data: string | ArrayBuffer | ArrayBufferView): Uint8Array => {
+	if (typeof data === "string") return TEXT_ENCODER.encode(data);
+	if (data instanceof ArrayBuffer) return new Uint8Array(data);
+	return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+};
 
 export interface FSStats {
 	name: string;
@@ -318,8 +327,7 @@ export class FS {
 			.then(dirHandle => dirHandle.getFileHandle(fileName, { create: true }))
 			.then(fileHandle => fileHandle.createWritable())
 			.then(async writable => {
-				let toWrite: string | ArrayBuffer | Blob | ArrayBufferLike | BlobPart[];
-				const isView = (value: unknown): value is ArrayBufferView => ArrayBuffer.isView(value as any);
+				let toWrite: string | ArrayBuffer | ArrayBufferView | Blob;
 				if (isGitPackPath) {
 					encoding = "arraybuffer";
 				}
@@ -337,8 +345,8 @@ export class FS {
 					} else if (content instanceof ArrayBuffer) {
 						toWrite = content;
 						encoding = "arraybuffer";
-					} else if (isView(content)) {
-						toWrite = content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength);
+					} else if (isArrayBufferView(content)) {
+						toWrite = content;
 						encoding = "arraybuffer";
 					} else if (content instanceof Blob) {
 						toWrite = content;
@@ -356,12 +364,12 @@ export class FS {
 									for (let i = 0; i < content.length; i++) bytes[i] = content.charCodeAt(i) & 0xff;
 									toWrite = bytes.buffer;
 								} else {
-									toWrite = new TextEncoder().encode(content).buffer;
+									toWrite = TEXT_ENCODER.encode(content);
 								}
 							} else if (content instanceof ArrayBuffer) {
 								toWrite = content;
-							} else if (isView(content)) {
-								toWrite = content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength);
+							} else if (isArrayBufferView(content)) {
+								toWrite = content;
 							} else if (content instanceof Blob) {
 								toWrite = await content.arrayBuffer();
 							} else {
@@ -389,8 +397,8 @@ export class FS {
 								toWrite = bytes.buffer;
 							} else if (content instanceof ArrayBuffer) {
 								toWrite = content;
-							} else if (isView(content)) {
-								toWrite = content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength);
+							} else if (isArrayBufferView(content)) {
+								toWrite = content;
 							} else if (content instanceof Blob) {
 								toWrite = await content.arrayBuffer();
 							} else {
@@ -402,9 +410,9 @@ export class FS {
 							if (typeof content === "string") {
 								toWrite = content;
 							} else if (content instanceof ArrayBuffer) {
-								toWrite = new TextDecoder().decode(content);
-							} else if (isView(content)) {
-								toWrite = new TextDecoder().decode(content);
+								toWrite = TEXT_DECODER.decode(content);
+							} else if (isArrayBufferView(content)) {
+								toWrite = TEXT_DECODER.decode(content);
 							} else if (content instanceof Blob) {
 								toWrite = await content.text();
 							} else {
@@ -453,8 +461,6 @@ export class FS {
 		const originalFile = String(file || "");
 		const normalizedPath = this.normalizePath(file);
 		const rootRelativePath = originalFile.startsWith("/") ? normalizedPath : `/${originalFile.replace(/^\/+/, "")}`;
-		// @ts-expect-error type inference
-		const ext = (String(normalizedPath).split("?")[0].split("#")[0].split(".").pop() || "").toLowerCase();
 		if (typeof fTypeorcb === "string") {
 			type = fTypeorcb;
 		} else if (typeof fTypeorcb === "object" && fTypeorcb !== null) {
@@ -464,10 +470,9 @@ export class FS {
 			} else {
 				type = encoding as "utf8" | "arraybuffer" | "blob" | "base64";
 			}
-		} else if (BINARY_EXTENSIONS.has(ext) || normalizedPath.includes("/objects/") || normalizedPath.includes("/objects/pack/")) {
-			type = "arraybuffer";
 		} else {
-			type = "utf8";
+			const ext = (normalizedPath.split("?")[0]?.split("#")[0]?.split(".").pop() || "").toLowerCase();
+			type = BINARY_EXTENSIONS.has(ext) || normalizedPath.includes("/objects/") || normalizedPath.includes("/objects/pack/") ? "arraybuffer" : "utf8";
 		}
 		let cb: (err: Error | null, data: any) => void;
 		if (typeof fTypeorcb === "string" || typeof fTypeorcb === "object") {
@@ -487,7 +492,7 @@ export class FS {
 				if (type === "arraybuffer") {
 					file.arrayBuffer()
 						.then(data => {
-							const payload = isOptionsObjectRead ? Buffer.from(new Uint8Array(data)) : data;
+							const payload = isOptionsObjectRead ? Buffer.from(data) : data;
 							if (cb && typeof cb === "function") cb(null, payload);
 						})
 						.catch(err => {
@@ -957,10 +962,20 @@ export class FS {
 				await writable.write(chunk);
 				await writable.close();
 				appended = true;
+			} else if (file.size <= APPEND_REWRITE_LIMIT) {
+				const existing = new Uint8Array(await file.arrayBuffer());
+				const dataArray = toBytes(data);
+				const combined = new Uint8Array(existing.length + dataArray.length);
+				combined.set(existing, 0);
+				combined.set(dataArray, existing.length);
+				const writable = await fileHandle.createWritable();
+				await writable.write(combined);
+				await writable.close();
+				appended = true;
 			} else {
 				let writable: FileSystemWritableFileStream | null = null;
 				try {
-					// Append in place instead of reading and rewriting the whole file.
+					// Append in place instead of reading and rewriting a large file.
 					writable = await fileHandle.createWritable({ keepExistingData: true });
 					if (typeof writable.seek === "function") {
 						await writable.seek(file.size);
@@ -979,14 +994,7 @@ export class FS {
 			}
 			if (!appended) {
 				const existing = await file.arrayBuffer();
-				let dataArray: Uint8Array;
-				if (typeof data === "string") {
-					dataArray = new TextEncoder().encode(data);
-				} else if (data instanceof ArrayBuffer) {
-					dataArray = new Uint8Array(data);
-				} else {
-					dataArray = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-				}
+				const dataArray = toBytes(data);
 				const existingArray = new Uint8Array(existing);
 				const combined = new Uint8Array(existingArray.length + dataArray.length);
 				combined.set(existingArray, 0);
@@ -1450,7 +1458,7 @@ export class FS {
 							const entry = { ...this.perms[src] };
 							updMeta(this.handle, { [dest]: entry })
 								.then(() => {
-									this.perms = { ...this.perms, [dest]: entry };
+									this.perms[dest] = entry;
 									callback?.(null);
 								})
 								.catch(metaErr => callback?.(genError(metaErr, dest)));
@@ -1762,8 +1770,7 @@ export class FS {
 					if (pos !== null) {
 						await writable.seek(pos);
 					}
-					const encoder = new TextEncoder();
-					const data = encoder.encode(str);
+					const data = TEXT_ENCODER.encode(str);
 					await writable.write(data);
 					await writable.close();
 					if (cb) cb(null, data.length, str);
@@ -1846,7 +1853,7 @@ export class FS {
 				if (data instanceof Uint8Array) return data;
 				if (data instanceof ArrayBuffer) return new Uint8Array(data);
 				if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-				if (typeof data === "string") return new TextEncoder().encode(data);
+				if (typeof data === "string") return TEXT_ENCODER.encode(data);
 				return new Uint8Array(0);
 			};
 			if (cb) {
@@ -1905,7 +1912,7 @@ export class FS {
 			const updatedEntry = { ...perms, perms: [...perms.perms, "x"] };
 			updMeta(this.handle, { [normalizedPath]: updatedEntry })
 				.then(() => {
-					this.perms = { ...this.perms, [normalizedPath]: updatedEntry };
+					this.perms[normalizedPath] = updatedEntry;
 					callback?.(true);
 				})
 				.catch(error => {
