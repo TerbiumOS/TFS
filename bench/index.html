@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" href="data:,">
+    <title>TFS Benchmark Suite</title>
+    <style>
+        :root { color-scheme: light; }
+        body { font-family: system-ui, sans-serif; margin: 2rem; color: #222; max-width: 1600px; }
+        h1 { margin-bottom: 0.25rem; }
+        h2 { margin-top: 2rem; }
+        p { max-width: 1100px; line-height: 1.45; }
+        code { background: #f3f3f3; padding: 0.1rem 0.3rem; border-radius: 3px; }
+        table { border-collapse: collapse; margin-top: 1rem; font-size: 0.86rem; }
+        th, td { border: 1px solid #ccc; padding: 0.32rem 0.55rem; text-align: right; white-space: nowrap; }
+        th:first-child, td:first-child { text-align: left; }
+        th { background: #f3f3f3; position: sticky; top: 0; z-index: 1; }
+        .group { background: #fafafa; font-weight: 600; text-align: left; }
+        #status { margin-left: 1rem; color: #666; }
+        #progress { height: 0.5rem; background: #eee; border-radius: 3px; margin-top: 0.75rem; overflow: hidden; max-width: 800px; }
+        #progress > div { height: 100%; width: 0; background: #2b6cb0; transition: width 0.15s ease; }
+        .slower { color: #b00020; font-weight: 600; }
+        .faster { color: #1b7e2e; font-weight: 600; }
+        .best { font-weight: 700; background: #e8f5e9; }
+        .error { color: #b00020; white-space: normal; text-align: left; }
+        .controls { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+        button { padding: 0.35rem 0.8rem; cursor: pointer; }
+        button:disabled { cursor: default; opacity: 0.6; }
+        #meta { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.9rem; font-size: 0.85rem; margin-top: 0.75rem; }
+        #meta dt { font-weight: 600; }
+        #meta dd { margin: 0; word-break: break-word; }
+        .legend { font-size: 0.82rem; color: #555; }
+        .warn { color: #8a4b00; }
+    </style>
+    <!-- Current TFS build (npm run build) -->
+    <script src="../dist/web/tfs.js"></script>
+    <script>
+        window.TFSCurrent = window.tfs;
+    </script>
+    <!-- Original TFS build from git commit a0489bf, bundled separately so both can be compared in one page -->
+    <script src="./vendor/tfs-old.js"></script>
+    <script>
+        window.TFSOld = window.tfs;
+        window.tfs = window.TFSCurrent;
+    </script>
+    <!-- LightningFS 4.10.5 (IndexedDB-backed), vendored from @isomorphic-git/lightning-fs -->
+    <script src="./vendor/lightning-fs.min.js"></script>
+</head>
+<body>
+    <h1>TFS Benchmark Suite</h1>
+    <p>
+        Compares <strong>Native OPFS</strong>, <strong>TFS current</strong> (<code>dist/web/tfs.js</code>),
+        <strong>TFS original</strong> (git commit <code>a0489bf</code>, built from the pre-optimization sources), and
+        <strong>LightningFS 4.10.5</strong> (<code>@isomorphic-git/lightning-fs</code>, IndexedDB-backed).
+        Every implementation runs every scenario against its own fresh, isolated root:
+        OPFS <code>tfs-bench/&lt;scenario&gt;/{native,tfs-current,tfs-old}</code>,
+        and the IndexedDB database <code>tfs-bench-lightning-&lt;scenario&gt;</code>.
+        Nothing written by one scenario can affect another.
+    </p>
+    <p>
+        Times are milliseconds per operation (one iteration = one operation, or one full batch for the stress tests).
+        Native resolves the parent directory on every call, the way most OPFS code does.
+        TFS uses <code>fs.promises</code>. LightningFS uses its <code>fs.promises</code> API; because LightningFS has no
+        <code>appendFile</code>, its append scenario is a <code>readFile</code> + <code>writeFile</code> combination.
+        Each scenario discards warmup iterations and reports median, p95, p99, mean, min, max and ops/s.
+        Ratios are medians: 1.00x means the same speed as native OPFS.
+    </p>
+    <p class="warn">
+        LightningFS caveat: LightningFS keeps its file metadata in an in-memory CacheFS and debounces writing its
+        superblock to IndexedDB (500 ms), so its metadata operations (stat, readdir, mkdir, rmdir) are much faster
+        than real persistent stores and do not wait for the metadata to reach disk. TFS and native OPFS are durable
+        when the operation resolves (TFS coalesces only its <code>.TSD</code> metadata write, flushed within ~250 ms or
+        on <code>flushMetadata()</code> / page hide).
+    </p>
+    <div class="controls">
+        <span>Iterations: <code id="iterations"></code> (override with <code>?n=500</code>)</span>
+        <button id="run" type="button">Run benchmark</button>
+        <button id="download" type="button" disabled>Download JSON</button>
+        <span id="status">idle</span>
+    </div>
+    <div id="progress"><div id="progressBar"></div></div>
+    <dl id="meta"></dl>
+    <p class="legend">
+        Ratio colors: green &lt; 0.95x, red &gt; 1.05x relative to native OPFS.
+        The fastest successful median for each operation is highlighted in the summary table.
+    </p>
+    <h2>Summary (median ms)</h2>
+    <div id="results"></div>
+    <h2>Detailed statistics</h2>
+    <div id="details"></div>
+    <script src="./bench.js"></script>
+</body>
+</html>

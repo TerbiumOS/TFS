@@ -68,6 +68,35 @@ however, if your lazy or are using some kind of compatability layer and still wa
 
 As for the actual FS Usage, it remains the same as [Filer](https://github.com/filerjs/filer?tab=readme-ov-file#api-reference) which targets a [node:fs](https://nodejs.org/api/fs.html) like syntax
 
+## Metadata Storage
+
+TFS stores permission metadata in a compact binary `.TSD` index. The index is hidden from TFS directory listings and is initialized before `TFS.init()` resolves. Existing `.TFS_STORE` JSON files are migrated on first use, marked as migrated in the TSD header, and removed after the new index is safely written.
+
+Permission updates are kept in memory and written to `.TSD` in a single coalesced flush about 250ms after the last change, so file writes no longer wait on a full metadata rewrite. A change is only guaranteed on disk after that flush.
+
+For async performance tests, use `window.tfs.fs.promises.writeFile`, `readFile`, and `unlink`. The callback-style methods intentionally return `void` and must be measured through their callbacks.
+
+## Benchmarks
+
+`bench/index.html` is a detailed benchmark/stress suite comparing four implementations on the same scenarios:
+
+- **Native OPFS** (File System Access API handles, resolving the parent directory on every call)
+- **TFS current** (`dist/web/tfs.js`, built from the current sources)
+- **TFS original** (web bundle built from git commit `a0489bf`, before the performance work)
+- **LightningFS 4.10.5** (`@isomorphic-git/lightning-fs`, IndexedDB-backed)
+
+Build first (`npm run build`), then run `npm run bench` (a tiny static server for the repo root on port 8765; pass another port with `node bench/serve.mjs 9000`) and open `http://localhost:8765/bench/`. OPFS requires a secure context (`localhost` is one). Press **Run benchmark**; results stream in as each scenario finishes and can be exported with **Download JSON**.
+
+The suite runs 23 scenarios across small/large writes (256 B, 1 KB, 64 KB, 1 MB, nested paths), appends, write+read round trips, concurrent batches (10 and 50 files), reads (1 KB/64 KB/1 MB), stat file/directory, readdir (300 and 1000 entries), readdir+stat, unlink, batch unlink, mkdir, rmdir, and a mixed session. Every scenario x implementation gets a fresh isolated root (`tfs-bench/<scenario>/{native,tfs-current,tfs-old}` and IndexedDB `tfs-bench-lightning-<scenario>`), so earlier scenarios cannot skew later metadata timings. Warmup iterations are discarded, and each result reports median, p95, p99, mean, min, max, std dev and ops/s; the summary table shows medians plus ratios (current/native, old/native, lightning/native, current/old).
+
+Useful query parameters: `?n=500` (base measured iterations, default 200), `?warmup=20`, and `?only=write-1kb,append-1kb,mixed-session` (comma-separated scenario IDs). Heavy scenarios cap their iteration count (for example 1 MB writes, readdir-1000, batch writes) so a run stays reasonable.
+
+Notes on fairness:
+
+- TFS keeps permission metadata in memory and coalesces `.TSD` writes (~250 ms) or on `flushMetadata()` / page hide; a TFS write resolving does not mean the `.TSD` metadata has reached disk.
+- LightningFS serves metadata from its in-memory CacheFS and debounces its superblock write by 500 ms, so its `stat`/`readdir`/`mkdir`/`rmdir` timings do not reflect durable metadata writes. It also has no `appendFile`, so its append scenario is `readFile` + `writeFile`.
+- The vendored builds are documented in `bench/vendor/README.md`.
+
 ## Contributing
 
 Contributions are always welcome! Feel free to make a PR to help advance this project even further as its not just intended for Terbium use but also for use in projects that already rely on Filer for storage
@@ -86,6 +115,6 @@ Libraries Used
 
 Made with ❤️ By the Terbium Development Team
 
-&copy; Copyright 2025 TerbiumOS Development
+&copy; Copyright 2026 TerbiumOS Development
 
 Licensed Under the [Apache 2.0 License](./LICENSE)
